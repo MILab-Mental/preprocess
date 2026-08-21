@@ -29,6 +29,9 @@ DEFAULT_CNN_DETECTOR = SCRIPT_DIR / "video_pre" / "models" / "mmod_human_face_de
 VIDEO_EXTENSIONS = {
     ".mp4", ".avi", ".mkv", ".mov", ".webm", ".flv", ".mpg", ".mpeg", ".m4v", ".ts", ".vob"
 }
+AUDIO_EXTENSIONS = {
+    ".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".aiff", ".aif"
+}
 IGNORED_DIRS = {".git", ".cache", ".ipynb_checkpoints", "__pycache__", "processedResults"}
 
 
@@ -43,7 +46,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Recursively preprocess a video dataset")
     parser.add_argument("--input", required=True, type=Path, help="input dataset directory")
     parser.add_argument("--output", required=True, type=Path, help="output directory")
-    parser.add_argument("--workers", type=int, default=8, help="worker count; with --split defaults to GPU count")
+    parser.add_argument("--workers", type=int, default=8, help="worker count; selected GPUs are shared round-robin")
     parser.add_argument("--limit", type=int, default=0, help="process only the first N videos")
     parser.add_argument("--include-hidden", action="store_true")
     parser.add_argument("--face-predictor", type=Path, help="optional 68-point dlib predictor")
@@ -54,19 +57,31 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--ffmpeg-threads", type=int, default=1)
     parser.add_argument("--split", action="store_true", help="run ASR and face preprocessing in parallel, then split both outputs")
+    parser.add_argument("--audio", action="store_true", help="process audio files only: run ASR and write split WAV audio")
+    parser.add_argument("--mullin", action="store_true", help="use the Qwen3-ASR multilingual sentence splitter")
     parser.add_argument("--language", help="ASR language code, for example zh or en; omit for auto-detection")
     parser.add_argument("--asr-device", choices=("auto", "cpu", "cuda"), default="cuda")
-    parser.add_argument("--gpus", help="comma-separated GPU IDs for --split, for example 0,1,2")
+    parser.add_argument(
+        "--gpus",
+        type=int,
+        default=0,
+        help="number of GPUs to use; 0 (default) uses all GPUs visible to this process",
+    )
     parser.add_argument("--ffprobe", default="ffprobe")
     parser.add_argument("--audio-sample-rate", type=int, default=16000, help="sample rate for split WAV audio")
     parser.add_argument("--force", action="store_true", help="reprocess files with existing outputs")
     return parser.parse_args()
 
 
-def discover(root: Path, include_hidden: bool, excluded_root: Path | None = None) -> list[Path]:
+def discover(
+    root: Path,
+    include_hidden: bool,
+    excluded_root: Path | None = None,
+    extensions: set[str] = VIDEO_EXTENSIONS,
+) -> list[Path]:
     paths = []
     for path in root.rglob("*"):
-        if not path.is_file() or path.suffix.lower() not in VIDEO_EXTENSIONS:
+        if not path.is_file() or path.suffix.lower() not in extensions:
             continue
         if excluded_root is not None:
             try:
@@ -120,6 +135,24 @@ def split_outputs_complete(
     return True
 
 
+def audio_split_outputs_complete(output_root: Path, relative_path: Path, split_txt: Path) -> bool:
+    """Return whether all final audio-only artifacts for one input file exist."""
+    if not split_txt.is_file():
+        return False
+    try:
+        sentences = read_sentence_times(split_txt)
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if not sentences:
+        return False
+    audio_root = output_root / "audios"
+    for index in range(1, len(sentences) + 1):
+        path = audio_root / relative_path.parent / f"{relative_path.stem}-s{index:04d}.wav"
+        if not path.is_file() or path.stat().st_size == 0:
+            return False
+    return True
+
+
 def face_command(
     input_path: Path,
     output: Path,
@@ -147,6 +180,32 @@ def face_command(
     if mean_face:
         command.extend(["--mean-face", str(mean_face)])
     return command
+
+
+def visible_gpu_ids() -> list[str]:
+    """Return GPU selectors visible to this process, preserving CUDA masking."""
+    configured = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if configured is not None:
+        return [item.strip() for item in configured.split(",") if item.strip()]
+
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def gpu_environment(gpu_id: str | None) -> dict[str, str]:
+    """Build a child environment constrained to one selected GPU."""
+    environment = os.environ.copy()
+    if gpu_id is not None:
+        environment["CUDA_VISIBLE_DEVICES"] = gpu_id
+    return environment
 
 
 def probe_fps(path: Path, ffprobe: str = "ffprobe") -> float:
@@ -331,7 +390,20 @@ def split_audio(
     return outputs
 
 
-def write_output_lists(output_root: Path, split: bool) -> None:
+def write_output_lists(output_root: Path, split: bool, audio_only: bool = False) -> None:
+    if audio_only:
+        audio_root = output_root / "audios"
+        audio_pattern = re.compile(r"-s\d{4}\.wav$", re.IGNORECASE)
+        audio_paths = sorted(
+            (path for path in audio_root.rglob("*.wav") if audio_pattern.search(path.name)),
+            key=lambda path: path.relative_to(audio_root).as_posix(),
+        ) if audio_root.is_dir() else []
+        (output_root / "audio.list").write_text(
+            "".join(f"{path.relative_to(audio_root).as_posix()}\n" for path in audio_paths),
+            encoding="utf-8",
+        )
+        return
+
     videos_root = output_root / "videos"
     if split:
         video_pattern = re.compile(r"-s\d{4}\.mp4$", re.IGNORECASE)
@@ -410,6 +482,25 @@ def archive_failed_video(input_path: Path, input_root: Path, output_root: Path) 
         raise
 
 
+def remove_failed_video_archive(relative_path: Path, output_root: Path) -> bool:
+    """Remove a stale failure archive after the matching input succeeds."""
+    archive_path = output_root / "fail_videos" / relative_path
+    try:
+        archive_path.unlink()
+    except FileNotFoundError:
+        return False
+
+    fail_root = output_root / "fail_videos"
+    parent = archive_path.parent
+    while parent != fail_root:
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+    return True
+
+
 def process_one(
     input_path: Path,
     relative_path: Path,
@@ -426,8 +517,9 @@ def process_one(
     split: bool,
     language: str | None,
     asr_device: str,
-    gpu_id: int | None,
+    gpu_id: str | None,
     audio_sample_rate: int,
+    mullin: bool = False,
 ) -> tuple[Result, str]:
     total_started = time.perf_counter()
     timings: dict[str, float] = {}
@@ -442,19 +534,18 @@ def process_one(
             )
         media_duration, has_audio = probe_media(input_path, ffprobe)
         temporary_output = output / ".split_tmp"
+        splitter = "sentence_level_split_funasr_mullin.py" if mullin else "sentence_level_split_funasr.py"
         split_command = [
-            sys.executable, str(SCRIPT_DIR / "sentence_level_split_funasr.py"),
+            sys.executable, str(SCRIPT_DIR / splitter),
             "--input", str(input_path), "--output", str(split_txt),
             "--device", asr_device, "--ffmpeg", ffmpeg,
         ]
         if language:
             split_command.extend(["--language", language])
-        asr_env = os.environ.copy()
+        asr_env = gpu_environment(None)
         if asr_device == "cuda" and gpu_id is not None:
             asr_env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-        face_env = os.environ.copy()
-        if gpu_id is not None:
-            face_env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+        face_env = gpu_environment(gpu_id)
         video_output, landmark_output = output_paths(temporary_output, relative_path)
         face_done = not force and video_output.is_file() and landmark_output.is_file()
         asr_done = not force and split_txt.is_file()
@@ -534,6 +625,7 @@ def process_one(
         ),
         capture_output=True,
         text=True,
+        env=gpu_environment(gpu_id),
     )
     timings["face"] = time.perf_counter() - face_started
     log = split_log + completed.stdout + completed.stderr
@@ -544,76 +636,156 @@ def process_one(
     return Result(relative_path.as_posix(), "ok", summary), log
 
 
+def process_audio_one(
+    input_path: Path,
+    relative_path: Path,
+    output: Path,
+    force: bool,
+    ffmpeg: str,
+    ffprobe: str,
+    language: str | None,
+    asr_device: str,
+    gpu_id: str | None,
+    audio_sample_rate: int,
+    mullin: bool = False,
+) -> tuple[Result, str]:
+    """Create ASR-timed WAV segments for an audio input without video processing."""
+    total_started = time.perf_counter()
+    timings: dict[str, float] = {}
+    split_txt = output / "split" / relative_path.with_suffix(".sentences.txt")
+    if not force and audio_split_outputs_complete(output, relative_path, split_txt):
+        summary = timing_summary(timings, time.perf_counter() - total_started)
+        return Result(relative_path.as_posix(), "skipped", f"audio split outputs already exist; {summary}"), (
+            "SKIP: audio split outputs already exist\n" + summary + "\n"
+        )
+
+    media_duration, has_audio = probe_media(input_path, ffprobe)
+    if not has_audio:
+        summary = timing_summary(timings, time.perf_counter() - total_started)
+        return Result(relative_path.as_posix(), "failed", f"no audio stream; {summary}"), summary + "\n"
+
+    asr_done = not force and split_txt.is_file()
+    if asr_done:
+        asr_output = "ASR: skipped; output exists\n"
+    else:
+        splitter = "sentence_level_split_funasr_mullin.py" if mullin else "sentence_level_split_funasr.py"
+        command = [
+            sys.executable, str(SCRIPT_DIR / splitter),
+            "--input", str(input_path), "--output", str(split_txt),
+            "--device", asr_device, "--ffmpeg", ffmpeg,
+        ]
+        if language:
+            command.extend(["--language", language])
+        asr_env = gpu_environment(None)
+        if asr_device == "cuda" and gpu_id is not None:
+            asr_env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+        asr_started = time.perf_counter()
+        completed = subprocess.run(command, capture_output=True, text=True, env=asr_env)
+        timings["asr"] = time.perf_counter() - asr_started
+        asr_output = completed.stdout + completed.stderr
+        if completed.returncode:
+            summary = timing_summary(timings, time.perf_counter() - total_started)
+            return Result(relative_path.as_posix(), "failed", f"ASR exit code {completed.returncode}; {summary}"), asr_output + summary + "\n"
+
+    try:
+        sentences = read_sentence_times(split_txt) if split_txt.is_file() else []
+        if not sentences:
+            sentences = write_fixed_sentence_times(split_txt, media_duration)
+            asr_output += f"SPLIT: fixed 5-second fallback; sentences={len(sentences)}\n"
+        audio_split_started = time.perf_counter()
+        split_audio(input_path, output, relative_path, sentences, ffmpeg, audio_sample_rate)
+        timings["audio_split"] = time.perf_counter() - audio_split_started
+    except Exception as exc:
+        summary = timing_summary(timings, time.perf_counter() - total_started)
+        return Result(relative_path.as_posix(), "failed", f"{exc}; {summary}"), asr_output + summary + "\n"
+
+    summary = timing_summary(timings, time.perf_counter() - total_started)
+    return Result(relative_path.as_posix(), "ok", f"split {len(sentences)} sentences; {summary}"), asr_output + summary + "\n"
+
+
 def main() -> int:
     args = parse_args()
+    if args.audio and args.split:
+        raise SystemExit("--audio and --split cannot be used together")
+    if args.mullin and not (args.audio or args.split):
+        raise SystemExit("--mullin requires --audio or --split")
     input_root = args.input.resolve()
     output_root = args.output.resolve()
     if not input_root.is_dir():
         raise SystemExit(f"input directory does not exist: {input_root}")
     if args.workers < 0:
         raise SystemExit("--workers must be non-negative")
+    if args.gpus < 0:
+        raise SystemExit("--gpus must be non-negative")
     if args.limit < 0:
         raise SystemExit("--limit must be non-negative")
-    for path in (args.face_predictor, args.cnn_detector, args.mean_face):
-        if path is not None and not path.is_file():
-            raise SystemExit(f"file does not exist: {path}")
+    if not args.audio:
+        for path in (args.face_predictor, args.cnn_detector, args.mean_face):
+            if path is not None and not path.is_file():
+                raise SystemExit(f"file does not exist: {path}")
 
-    paths = discover(input_root, args.include_hidden, output_root)
+    paths = discover(
+        input_root,
+        args.include_hidden,
+        output_root,
+        AUDIO_EXTENSIONS if args.audio else VIDEO_EXTENSIONS,
+    )
     if args.limit:
         paths = paths[:args.limit]
     output_root.mkdir(parents=True, exist_ok=True)
-    (output_root / "videos").mkdir(exist_ok=True)
-    (output_root / "landmark").mkdir(exist_ok=True)
-    (output_root / "fail_videos").mkdir(exist_ok=True)
+    if not args.audio:
+        (output_root / "videos").mkdir(exist_ok=True)
+        (output_root / "landmark").mkdir(exist_ok=True)
+        (output_root / "fail_videos").mkdir(exist_ok=True)
     logs_root = output_root / "logs"
     logs_root.mkdir(exist_ok=True)
     relative_paths = [path.relative_to(input_root) for path in paths]
 
-    if args.split and args.asr_device == "auto":
+    if (args.split or args.audio) and args.asr_device == "auto":
         try:
             import torch
             args.asr_device = "cuda" if torch.cuda.is_available() else "cpu"
         except ModuleNotFoundError:
             args.asr_device = "cpu"
 
-    if args.split:
-        if args.gpus:
-            try:
-                gpu_ids = [int(item.strip()) for item in args.gpus.split(",") if item.strip()]
-            except ValueError as exc:
-                raise SystemExit(f"invalid --gpus value: {args.gpus}") from exc
-            if not gpu_ids:
-                raise SystemExit("--gpus must contain at least one GPU ID")
-        elif args.asr_device == "cuda":
-            try:
-                import torch
-                gpu_count = torch.cuda.device_count()
-            except ModuleNotFoundError as exc:
-                raise SystemExit("--split with CUDA requires PyTorch; install torch or use --asr-device cpu") from exc
-            if gpu_count < 1:
-                raise SystemExit("no CUDA GPU detected; use --asr-device cpu or pass a valid CUDA environment")
-            gpu_ids = list(range(gpu_count))
-        else:
-            gpu_ids = [0]
-        worker_count = args.workers or len(gpu_ids)
-        if args.workers > len(gpu_ids):
-            print("worker count exceeds GPU count; GPUs will be shared round-robin", flush=True)
+    all_gpu_ids = visible_gpu_ids()
+    if args.gpus and args.gpus > len(all_gpu_ids):
+        raise SystemExit(
+            f"--gpus {args.gpus} requested, but only {len(all_gpu_ids)} GPU(s) are visible"
+        )
+    gpu_ids = all_gpu_ids if args.gpus == 0 else all_gpu_ids[:args.gpus]
+    if (args.split or args.audio) and args.asr_device == "cuda" and not gpu_ids:
+        raise SystemExit("no CUDA GPU detected; use --asr-device cpu")
+    worker_count = args.workers or (
+        len(gpu_ids) if gpu_ids else max(1, min(8, os.cpu_count() or 1))
+    )
+    if gpu_ids and worker_count > len(gpu_ids):
+        print("worker count exceeds selected GPU count; GPUs will be shared round-robin", flush=True)
+    if gpu_ids:
+        print(f"Using GPU(s): {', '.join(gpu_ids)}", flush=True)
     else:
-        gpu_ids = []
-        worker_count = args.workers or max(1, min(8, os.cpu_count() or 1))
-    args.gpu_ids = gpu_ids
-    print(f"Discovered {len(paths)} videos under {input_root}")
+        print("No GPU detected; face processing will use dlib's CPU path", flush=True)
+    input_kind = "audio files" if args.audio else "videos"
+    print(f"Discovered {len(paths)} {input_kind} under {input_root}")
     results: list[Result] = []
     with ThreadPoolExecutor(max_workers=worker_count) as pool:
         futures = {
             pool.submit(
-                process_one, path, relative_path, output_root, args.force,
-                args.face_predictor, args.cnn_detector, args.mean_face,
-                args.landmark_stride, args.detector_upsample,
-                args.ffmpeg, args.ffmpeg_threads, args.ffprobe, args.split,
-                args.language, args.asr_device,
-                args.gpu_ids[index % len(args.gpu_ids)] if args.split else None,
-                args.audio_sample_rate,
+                process_audio_one if args.audio else process_one,
+                *(
+                    (path, relative_path, output_root, args.force, args.ffmpeg, args.ffprobe,
+                     args.language, args.asr_device,
+                     gpu_ids[index % len(gpu_ids)] if gpu_ids else None,
+                     args.audio_sample_rate, args.mullin)
+                    if args.audio else
+                    (path, relative_path, output_root, args.force,
+                     args.face_predictor, args.cnn_detector, args.mean_face,
+                     args.landmark_stride, args.detector_upsample,
+                     args.ffmpeg, args.ffmpeg_threads, args.ffprobe, args.split,
+                     args.language, args.asr_device,
+                     gpu_ids[index % len(gpu_ids)] if gpu_ids else None,
+                     args.audio_sample_rate, args.mullin)
+                ),
             ): (path, relative_path)
             for index, (path, relative_path) in enumerate(zip(paths, relative_paths))
         }
@@ -623,7 +795,7 @@ def main() -> int:
                 result, log = future.result()
             except Exception as exc:
                 result, log = Result(relative_path.as_posix(), "failed", repr(exc)), f"{type(exc).__name__}: {exc}\n"
-            if result.status == "failed":
+            if result.status == "failed" and not args.audio:
                 try:
                     archive_failed_video(input_path, input_root, output_root)
                     log += f"FAILED VIDEO: copied to fail_videos/{relative_path.as_posix()}\n"
@@ -634,13 +806,19 @@ def main() -> int:
                         f"{result.message}; failed video archive error: {exc}",
                     )
                     log += f"FAILED VIDEO ARCHIVE ERROR: {type(exc).__name__}: {exc}\n"
+            elif not args.audio:
+                try:
+                    if remove_failed_video_archive(relative_path, output_root):
+                        log += f"FAILED VIDEO: removed stale archive fail_videos/{relative_path.as_posix()}\n"
+                except OSError as exc:
+                    log += f"FAILED VIDEO ARCHIVE CLEANUP ERROR: {type(exc).__name__}: {exc}\n"
             results.append(result)
             log_path = logs_root / relative_path.with_suffix(".log")
             log_path.parent.mkdir(parents=True, exist_ok=True)
             log_path.write_text(log, encoding="utf-8")
             print(f"[{index}/{len(paths)}] {result.status}: {result.relative_path} | {result.message}", flush=True)
 
-    write_output_lists(output_root, args.split)
+    write_output_lists(output_root, args.split, args.audio)
     results.sort(key=lambda item: item.relative_path)
     failed = [item for item in results if item.status == "failed"]
     failed_path = logs_root / "failed.tsv"

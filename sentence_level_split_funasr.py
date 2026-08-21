@@ -24,7 +24,7 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 FUNASR_MODEL = SCRIPT_DIR / "video_pre" / "models" / "Fun-ASR-Nano-2512"
 VAD_MODEL = SCRIPT_DIR / "video_pre" / "models" / "fsmn-vad"
-remote_code = "video_pre" / "model.py"
+remote_code = SCRIPT_DIR / "video_pre" / "model.py"
 
 MIN_SENTENCE_DURATION = 2.0
 
