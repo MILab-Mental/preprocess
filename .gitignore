@@ -42,3 +42,7 @@ Thumbs.db
 # Locally downloaded model weights
 /video_pre/models/Fun-ASR-Nano-2512/
 /video_pre/models/fsmn-vad/
+
+# Local PDF recognition files
+/pdfreg/
+
